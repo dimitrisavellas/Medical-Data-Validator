@@ -1,0 +1,4 @@
+patient_id,visit_date,measurement,lab_test,notes
+P001,2024-01-10,,glucose,Fasting
+P002,2024-01-10,5000,glucose,Fasting
+P003,2024-01-10,95,glucose,

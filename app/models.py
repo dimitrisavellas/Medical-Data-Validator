@@ -14,3 +14,5 @@ class AuditLog(Base):
     details: Mapped[str] = mapped_column(Text)
     user: Mapped[str] = mapped_column(String(100), default='system')
     record_hash: Mapped[str] = mapped_column(String(64), nullable=True)  # SHA-256 hash
+    prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    entry_hash: Mapped[str] = mapped_column(String(64), nullable=False)

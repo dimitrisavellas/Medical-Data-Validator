@@ -5,18 +5,6 @@ from app.config.settings import settings
 def setup_logging():
     logger.remove()
     
-    # JSON formatter
-    def json_serializer(record):
-        subset = {
-            "timestamp": record["time"].isoformat(),
-            "level": record["level"].name,
-            "message": record["message"],
-            "module": record["name"],
-            "function": record["function"],
-            "extra": record["extra"]
-        }
-        return subset
-
     logger.add(
         sys.stderr,
         level=settings.log_level,

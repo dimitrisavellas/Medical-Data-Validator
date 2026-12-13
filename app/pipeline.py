@@ -2,42 +2,25 @@ import hashlib
 import json
 import pandas as pd
 import pandera.pandas as pa
-from datetime import datetime
-from typing import Tuple, Dict, Optional
+from typing import Tuple, Dict, List, Optional
 from loguru import logger
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clinical_schema import ClinicalRecord, clinical_schema
-from app.models import AuditLog
+from app.audit import append_entry
 
 class ValidationService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    def calculate_hash(self, data: str) -> str:
+    def calculate_hash(self, data: bytes) -> str:
         """Calculate SHA-256 hash for data integrity"""
-        return hashlib.sha256(data.encode()).hexdigest()
+        return hashlib.sha256(data).hexdigest()
 
     async def log_audit(self, action: str, details: str, record_hash: Optional[str] = None):
-        """Log action to audit trail with strict transaction handling"""
-        try:
-            audit_entry = AuditLog(
-                action=action,
-                details=details,
-                record_hash=record_hash
-            )
-            self.db.add(audit_entry)
-            await self.db.commit() # Ensure atomicity at the log level if needed immediately, or let caller handle commit
-            # In a service pattern, usually we might let the UOW handle commit, but for audit logs we often want them immediate.
-            # However, sharing the session means we should be careful.
-            # Let's assume we commit here for the audit log specifically to ensure it's written.
-            # But if the main transaction fails, we might want to ANYWAY log the failure.
-            # For now, we use the passed session.
-        except Exception as e:
-            logger.error(f"Failed to write audit log: {e}")
-            # If logging fails, we might want to alert, but not crash the whole request?
-            # GxP requirements usually say if audit fails, everything must fail.
-            raise e
+        """Append an entry to the hash-chained audit trail"""
+        await append_entry(self.db, action, details, record_hash)
 
     async def process_file(self, content: bytes, filename: str) -> Dict:
         """Process and validate uploaded file"""
@@ -49,8 +32,10 @@ class ValidationService:
         except Exception as e:
             raise ValueError(f"Failed to parse CSV: {str(e)}")
 
-        raw_json = df.to_json()
-        input_hash = self.calculate_hash(raw_json)
+        # Standardize columns
+        df.columns = [str(col).strip().lower().replace(" ", "_") for col in df.columns]
+
+        input_hash = self.calculate_hash(content)
         
         await self.log_audit(
             action="EXTRACT",
@@ -59,76 +44,74 @@ class ValidationService:
         )
 
         # 2. VALIDATE
-        validation_results, df_validated = self._validate_dataframe(df)
+        try:
+            accepted, quarantined = self._validate_dataframe(df)
+        except ValueError as e:
+            # Record that the file was rejected, then let the endpoint return 400
+            await self.log_audit(action="REJECT", details=str(e), record_hash=input_hash)
+            raise
+        summary = {"total": len(df), "accepted": len(accepted), "quarantined": len(quarantined)}
         
         await self.log_audit(
             action="VALIDATE",
-            details=json.dumps(validation_results),
+            details=json.dumps({"summary": summary, "quarantined": quarantined}),
             record_hash=input_hash # Link validation to input hash
         )
 
-        # 3. TRANSFORM
-        df_clean = self._transform_dataframe(df_validated)
-        
-        output_json = df_clean.to_json()
-        output_hash = self.calculate_hash(output_json)
+        # 3. OUTPUT
+        output_hash = self.calculate_hash(json.dumps(accepted).encode())
 
         await self.log_audit(
-            action="TRANSFORM",
-            details=f"Cleaned records: {len(df_clean)}",
+            action="OUTPUT",
+            details=f"Accepted records: {len(accepted)}",
             record_hash=output_hash
         )
         
         return {
             "filename": filename,
-            "validation_results": validation_results,
-            "processed_records": len(df_clean),
             "input_hash": input_hash,
             "output_hash": output_hash,
-            "cleaned_data": df_clean.to_dict(orient="records")
+            "summary": summary,
+            "accepted": accepted,
+            "quarantined": quarantined
         }
 
-    def _validate_dataframe(self, df: pd.DataFrame) -> Tuple[Dict, pd.DataFrame]:
-        """Internal validation logic"""
-        results = {
-            "valid": True,
-            "timestamp": datetime.utcnow().isoformat(),
-            "errors": [],
-            "checks": {"errors": []}
-        }
-        
+    def _validate_dataframe(self, df: pd.DataFrame) -> Tuple[List[Dict], List[Dict]]:
+        """Split rows into accepted records and quarantined rows with reasons"""
+        reasons = {idx: [] for idx in df.index}
+
         # Pandera Schema Validation
         try:
-            validated_df = clinical_schema.validate(df, lazy=True)
+            clinical_schema.validate(df, lazy=True)
         except pa.errors.SchemaErrors as e:
-            results["valid"] = False
-            # Serializable error structure
-            results["errors"].append({"type": "schema", "details": str(e)})
-            validated_df = df # Continue with raw data if schema fails, to flag specific rows? 
-            # Or usually we might stop. Original code continued.
+            for _, failure in e.failure_cases.iterrows():
+                # Failures without a row index (e.g. a missing column) affect the whole file
+                if pd.isna(failure["index"]):
+                    raise ValueError(f"Schema check {failure['check']} failed for {failure['failure_case']}")
+                reasons[failure["index"]].append(f"{failure['column']}: {failure['check']}")
+
+        # Duplicate Check
+        duplicated = df.duplicated(subset=["patient_id", "visit_date", "lab_test"], keep=False)
+        for idx in df.index[duplicated]:
+            reasons[idx].append("duplicate of another row (patient_id, visit_date, lab_test)")
 
         # Pydantic Row Validation
-        for idx, row in df.iterrows():
+        accepted = []
+        # Plain dicts, because iterrows() can turn None back into NaN
+        rows = df.astype(object).where(df.notna(), None).to_dict(orient="index")
+        for idx, row in rows.items():
+            if reasons[idx]:
+                continue
             try:
-                ClinicalRecord(**row.to_dict())
-            except ValueError as e:
-                results["valid"] = False
-                results["checks"]["errors"].append({
-                    "row": idx + 2,
-                    "patient_id": row.get("patient_id", "unknown"),
-                    "error": str(e)
-                })
-        
-        return results, validated_df
+                record = ClinicalRecord(**row)
+                accepted.append(record.model_dump())
+            except ValidationError as e:
+                for error in e.errors():
+                    reasons[idx].append(error["msg"].removeprefix("Value error, "))
 
-    def _transform_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Clean and standardize"""
-        df_clean = df.copy()
-        # Drop rows where critical ID is missing
-        if 'patient_id' in df_clean.columns:
-            df_clean = df_clean.dropna(subset=['patient_id'])
+        quarantined = []
+        for idx, row in rows.items():
+            if reasons[idx]:
+                quarantined.append({"row": idx + 2, "patient_id": row["patient_id"], "reasons": reasons[idx]})
         
-        # Standardize columns
-        df_clean.columns = [str(col).strip().lower().replace(" ", "_") for col in df_clean.columns]
-        
-        return df_clean
+        return accepted, quarantined

@@ -1,19 +1,18 @@
-version: '3.8'
-
 services:
   web:
     build: .
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     volumes:
       - ./app:/app/app
-      - ./logs:/logs
+      - app_logs:/logs
       - ./data:/data
     environment:
       - DATABASE_URL=postgresql+asyncpg://user:password@db:5432/medical_validator
     ports:
       - "8000:8000"
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:8000/health" ]
       interval: 30s
@@ -38,3 +37,4 @@ services:
 
 volumes:
   postgres_data:
+  app_logs:

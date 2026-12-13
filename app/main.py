@@ -7,6 +7,7 @@ from sqlalchemy import select
 from app.database import get_db, engine
 from app.models import Base, AuditLog
 from app.pipeline import ValidationService
+from app.audit import verify_audit_chain, install_append_only_triggers
 from app.logging_config import logger
 
 @asynccontextmanager
@@ -15,13 +16,14 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing database tables...")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await install_append_only_triggers(conn)
     yield
     # Shutdown
     await engine.dispose()
 
 app = FastAPI(
     title="Medical Data Validator",
-    description="GxP-compliant microservice for clinical data validation",
+    description="GxP-inspired clinical data validation service",
     version="2.0.0",
     lifespan=lifespan
 )
@@ -57,10 +59,14 @@ async def get_audit_logs(
 ):
     try:
         result = await db.execute(
-            select(AuditLog).order_by(AuditLog.timestamp.desc()).limit(limit)
+            select(AuditLog).order_by(AuditLog.id.desc()).limit(limit)
         )
         logs = result.scalars().all()
         return logs
     except Exception as e:
         logger.error(f"Failed to retrieve audit logs: {e}")
         raise HTTPException(status_code=500, detail="Failed to retrieve logs")
+
+@app.get("/audit/verify")
+async def verify_audit(db: AsyncSession = Depends(get_db)):
+    return await verify_audit_chain(db)

@@ -1,6 +1,7 @@
 import pytest
 import pandas as pd
-from app.clinical_schema import ClinicalRecord
+from pandera.errors import SchemaError
+from app.clinical_schema import ClinicalRecord, clinical_schema
 
 def test_clinical_record_validation():
     """Test Pydantic schema validation"""
@@ -16,13 +17,15 @@ def test_clinical_record_validation():
 
 def test_invalid_patient_id():
     """Test that invalid patient IDs are rejected"""
-    with pytest.raises(ValueError):
-        ClinicalRecord(
-            patient_id="X001",
-            visit_date="2024-01-15",
-            measurement=98.5,
-            lab_test="blood_pressure"
-        )
+    df = pd.DataFrame([{
+        "patient_id": "X001",
+        "visit_date": "2024-01-15",
+        "measurement": 98.5,
+        "lab_test": "blood_pressure",
+        "notes": None
+    }])
+    with pytest.raises(SchemaError):
+        clinical_schema.validate(df)
 
 def test_measurement_range():
     """Test measurement range validation"""
@@ -30,6 +33,6 @@ def test_measurement_range():
         ClinicalRecord(
             patient_id="P001",
             visit_date="2024-01-15",
-            measurement=300,  # Out of range
+            measurement=350,  # Out of range
             lab_test="blood_pressure"
         )
